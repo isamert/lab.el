@@ -339,6 +339,16 @@ diff display."
   :type 'number
   :group 'lab)
 
+(defface lab-mention-face
+  '((t :inherit font-lock-constant-face :weight bold))
+  "Face for known GitLab project member `@username' mentions."
+  :group 'lab)
+
+(defface lab-mention-unknown-face
+  '((t :inherit shadow :underline t))
+  "Face for `@username' mentions not matching a known GitLab project member."
+  :group 'lab)
+
 ;;;; Internal variables/constants:
 
 (defvar lab--inspect-buffer-name "*lab inspect*"
@@ -542,6 +552,8 @@ is called with the input and parser result if given, and the
 buffer is killed.  When the user rejects the input, the on-reject
 function is called if given and the buffer is simply killed."
   (let* ((source-buffer (current-buffer))
+         (project-id (lab--mention-project-id))
+         (config (ignore-errors (lab--current-config)))
          (buffer (get-buffer-create buffer-name))
          (success-handler (lambda ()
                             (interactive)
@@ -571,6 +583,8 @@ function is called if given and the buffer is simply killed."
           (insert (gethash history-key lab--user-input-history init))
         (insert init))
       (funcall on-start)
+      (when (and project-id (eq mode lab-input-mode))
+        (lab--enable-mentions project-id 'capf config))
       (switch-to-buffer-other-window buffer))))
 
 (defun lab--extract-object-from-target (type target)
@@ -2314,16 +2328,19 @@ If nil, then formatted as \"now\".")
 
 ;; FIXME: This does not extend the background properties etc.
 (defun lab--markdown-fontify (text)
-  (with-temp-buffer
-    (insert text)
-    (when (featurep 'markdown-mode)
-      (delay-mode-hooks
-        (markdown-mode)
-        (font-lock-ensure)
-        (when lab-merge-request-diff-autofill-comments
-          (let ((fill-column lab-merge-request-diff-spacer-length))
-            (fill-region (point-min) (point-max))))))
-    (buffer-string)))
+  (let ((project-id (lab--mention-project-id)))
+    (lab--fontify-mentions
+     (with-temp-buffer
+       (insert text)
+       (when (featurep 'markdown-mode)
+         (delay-mode-hooks
+           (markdown-mode)
+           (font-lock-ensure)
+           (when lab-merge-request-diff-autofill-comments
+             (let ((fill-column lab-merge-request-diff-spacer-length))
+               (fill-region (point-min) (point-max))))))
+       (buffer-string))
+     project-id)))
 
 (defun lab--make-comment-header (comment)
   (concat "@" (lab--comment-username comment)
@@ -2713,6 +2730,8 @@ can call in the diff buffer.  By default it's bound to C-c ;"
         (setq-local lab--merge-request-threads threads)
         (setq-local lab--merge-request-diffs diffs)
         (setq-local lab--current-user current-user)
+        (lab--enable-mentions (alist-get 'project_id mr) nil
+                              (ignore-errors (lab--current-config)))
         (remove-overlays)
         (erase-buffer)
         (seq-each
@@ -3209,6 +3228,8 @@ and includes author information and timestamps."
         (setq-local lab--merge-request mr-info)
         (setq-local lab--merge-request-versions mr-versions)
         (setq-local lab--merge-request-threads mr-threads)
+        (lab--enable-mentions (alist-get 'project_id mr-info) 'highlight
+                              (ignore-errors (lab--current-config)))
         (let-alist mr-info
           (insert (format "#+TITLE: GitLab: %s (%s)\n\n" (lab--pretty-mr-name mr) .title))
           (insert (format "[[%s][Open at web]] | " url))
@@ -3871,6 +3892,199 @@ PARAMS is an plist where the keys are:
   (message ">> lab.el :: %s" msg)
   (when (require 'alert nil t)
     (alert msg :title "lab.el")))
+
+;;;; @mention completion and highlighting:
+
+(defconst lab--mention-regexp
+  "\\(?:^\\|[^a-zA-Z0-9._+-]\\)\\(@\\([a-zA-Z0-9._-]*[a-zA-Z0-9_-]\\)\\)"
+  "Regexp matching a GitLab `@username' mention.
+Group 1 is `@user', group 2 is `user'.")
+
+(defvar lab--project-members-cache (make-hash-table :test #'equal)
+  "Map of (HOST . PROJECT-ID) to ((USERNAME . NAME) ...), cached until refreshed.")
+
+(defvar lab--project-members-inflight (make-hash-table :test #'equal)
+  "Map of (HOST . PROJECT-ID) to pending callbacks for in-flight member fetches.")
+
+(defvar-local lab--mention-project-id nil
+  "GitLab project ID or hexified path associated with the current buffer.")
+
+(defvar-local lab--mention-host nil
+  "Cached GitLab host associated with the current buffer for mention lookups.")
+
+(defun lab--mention-project-id ()
+  "Return the GitLab project ID or hexified path for the current buffer, or nil."
+  (or lab--mention-project-id
+      (and (bound-and-true-p lab--merge-request)
+           (alist-get 'project_id lab--merge-request))
+      (ignore-errors (lab--project-path t))))
+
+(defun lab--project-members-cache-key (&optional project-id)
+  "Return the `lab--project-members-cache' key for PROJECT-ID or current buffer."
+  (when-let* ((pid (or project-id (lab--mention-project-id)))
+              (host (or lab--mention-host
+                        (ignore-errors (lab--current-host)))))
+    (cons host pid)))
+
+(defun lab--parse-project-members (members)
+  "Convert GitLab MEMBERS objects into active deduplicated (USERNAME . NAME) pairs."
+  (cl-delete-duplicates
+   (delq nil
+         (mapcar (lambda (member)
+                   (let-alist member
+                     (and (stringp .username)
+                          (not (string-empty-p .username))
+                          (not (member .state '("blocked" "banned" "deactivated")))
+                          (cons .username (if (stringp .name) .name "")))))
+                 members))
+   :key #'car :test #'equal :from-end t))
+
+(defun lab--cached-project-members (&optional project-id)
+  "Return cached (USERNAME . NAME) pairs for PROJECT-ID without network I/O."
+  (when-let* ((key (lab--project-members-cache-key project-id))
+              (entry (gethash key lab--project-members-cache 'miss))
+              ((not (eq entry 'miss))))
+    entry))
+
+(defun lab--fetch-project-members-async (project-id &optional callback config)
+  "Fetch GitLab members for PROJECT-ID asynchronously, then invoke CALLBACK."
+  (when-let* ((key (lab--project-members-cache-key project-id)))
+    (if (gethash key lab--project-members-inflight)
+        (when callback
+          (push callback (gethash key lab--project-members-inflight)))
+      (puthash key (and callback (list callback)) lab--project-members-inflight)
+      (lab--request
+       (format "projects/%s/members/all" project-id)
+       :per_page lab--max-per-page-result-count :%collect-all? t :%config config
+       :%success
+       (lambda (data)
+         (let ((users (lab--parse-project-members data))
+               (cbs (nreverse (gethash key lab--project-members-inflight))))
+           (puthash key users lab--project-members-cache)
+           (remhash key lab--project-members-inflight)
+           (dolist (cb cbs) (funcall cb users))))
+       :%error
+       (lambda (&rest _) (remhash key lab--project-members-inflight))))))
+
+(defun lab--refresh-mention-buffers (project-id)
+  "Re-fontify and re-render mentions in live buffers for PROJECT-ID."
+  (dolist (buf (buffer-list))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (when (equal (lab--mention-project-id) project-id)
+          (font-lock-flush)
+          (when (derived-mode-p 'lab-merge-request-diff-mode)
+            (let ((lab--mention-project-id project-id))
+              (dolist (ov (lab--all-comment-overlays-in-buffer))
+                (unless (lab--thread-collapsed? ov)
+                  (let ((comment (overlay-get ov 'lab-comment)))
+                    (delete-overlay ov)
+                    (save-excursion (lab--put-comment-overlay comment))))))))))))
+
+;;;###autoload
+(defun lab-refresh-project-members (&optional all)
+  "Re-sync cached GitLab members for the current project, or ALL with prefix arg."
+  (interactive "P")
+  (let* ((pid (unless all (lab--mention-project-id)))
+         (cfg (ignore-errors (lab--current-config)))
+         (pids (if pid
+                   (list pid)
+                 (delete-dups (mapcar #'cdr (hash-table-keys lab--project-members-cache))))))
+    (dolist (proj pids)
+      (when-let* ((key (lab--project-members-cache-key proj)))
+        (remhash key lab--project-members-cache))
+      (lab--fetch-project-members-async
+       proj
+       (lambda (users)
+         (lab--refresh-mention-buffers proj)
+         (when pid
+           (message "Refreshed %d GitLab members" (length users))))
+       cfg))
+    (unless pid
+      (message "Refreshing GitLab members for %d cached project(s)" (length pids)))))
+
+(defun lab-mention-capf ()
+  "Complete `@mentions' with the current GitLab project's cached members.
+When the member cache is cold, triggers an asynchronous fetch instead of
+blocking completion."
+  (when (looking-back "\\(?:^\\|[^a-zA-Z0-9._+-]\\)@\\([a-zA-Z0-9._-]*\\)"
+                      (line-beginning-position))
+    (let ((beg (match-beginning 1))
+          (end (match-end 1)))
+      (if-let* ((users (lab--cached-project-members)))
+          (list beg end users
+                :annotation-function
+                (lambda (login)
+                  (let ((name (cdr (assoc login users))))
+                    (when (and (stringp name) (not (string-empty-p name)))
+                      (concat "  " (propertize name 'face 'font-lock-doc-face)))))
+                :exclusive 'no)
+        (when-let* ((pid (lab--mention-project-id)))
+          (lab--fetch-project-members-async
+           pid (lambda (_) (lab--refresh-mention-buffers pid))
+           (ignore-errors (lab--current-config))))
+        nil))))
+
+(defun lab--mention-face (&optional project-id username users)
+  "Return the highlight face for USERNAME (or match group 2) in PROJECT-ID.
+When USERS is supplied, reuse it instead of querying the cache."
+  (let ((members (or users (lab--cached-project-members project-id)))
+        (name (or username (match-string-no-properties 2))))
+    (if (or (null members) (assoc name members))
+        'lab-mention-face
+      'lab-mention-unknown-face)))
+
+(defun lab--fontify-mentions (str &optional project-id)
+  "Return STR with `@username' mentions highlighted for PROJECT-ID."
+  (let ((pos 0)
+        (len (length str))
+        (users (lab--cached-project-members project-id)))
+    (while (and (< pos len) (string-match lab--mention-regexp str pos))
+      (let* ((mbeg (match-beginning 1))
+             (mend (match-end 1))
+             (user (match-string-no-properties 2 str))
+             (existing (get-text-property mbeg 'face str)))
+        (unless (memq existing '(markdown-inline-code-face markdown-code-face))
+          (put-text-property mbeg mend 'face (lab--mention-face project-id user users) str)))
+      (setq pos (match-end 1))))
+  str)
+
+(defun lab--enable-mentions (project-id &optional mode config)
+  "Warm GitLab member cache for PROJECT-ID; MODE enables `highlight' or `capf'."
+  (when project-id
+    (setq-local lab--mention-project-id project-id)
+    (setq-local lab--mention-host
+                (or (plist-get config :host)
+                    (ignore-errors (lab--current-host))))
+    (when mode
+      (font-lock-add-keywords
+       nil `((,lab--mention-regexp (1 (lab--mention-face) t))) 'append)
+      (font-lock-flush))
+    (when (eq mode 'capf)
+      (add-hook 'completion-at-point-functions #'lab-mention-capf -10 t))
+    (unless (lab--cached-project-members project-id)
+      (lab--fetch-project-members-async
+       project-id (lambda (_) (lab--refresh-mention-buffers project-id)) config))))
+
+(defun lab--enable-commit-mentions ()
+  "Enable GitLab `@mention' completion and highlighting in GitLab commit messages."
+  (let ((remote (lab-git-get-config "remote.origin.url"))
+        (host (when-let* ((current (ignore-errors (lab--current-host))))
+                (url-host (url-generic-parse-url current)))))
+    (when (and (not (s-blank? remote))
+               host
+               (string-match-p (regexp-quote host) remote))
+      (when-let* ((pid (ignore-errors (lab--project-path t))))
+        (lab--enable-mentions pid 'capf (ignore-errors (lab--current-config)))))))
+
+;;;###autoload
+(define-minor-mode lab-commit-mentions-mode
+  "Global minor mode enabling GitLab `@mention' completion in commit buffers."
+  :global t
+  :group 'lab
+  (if lab-commit-mentions-mode
+      (add-hook 'git-commit-mode-hook #'lab--enable-commit-mentions)
+    (remove-hook 'git-commit-mode-hook #'lab--enable-commit-mentions)))
 
 (provide 'lab)
 
