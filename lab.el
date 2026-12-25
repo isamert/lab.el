@@ -1332,6 +1332,15 @@ Example:
         :%success (lambda (data) (funcall resolve data))
         :%error (lambda (data _) (funcall reject data))))))))
 
+;;;###autoload
+(defalias 'lab-request #'lab--request
+  "Send a GitLab API request.
+Public alias for `lab--request'.")
+
+(defalias 'lab-request-promise #'lab--request-promise
+  "Promise version of `lab-request'.
+Public alias for `lab--request-promise'.")
+
 (defun lab--link-next (link-header)
   "Return URL with rel=\"next\" from LINK-HEADER, or nil."
   (when (and link-header
@@ -1958,30 +1967,37 @@ VARIABLES is an alist, like:
      :scope 'reviews_for_me
      :state 'opened))))
 
-(async-defun lab--participated-merge-requests ()
+(async-defun lab-participated-merge-requests (&optional state)
   "Get recently participated merge requests.
 This fetches merge requests referenced by recent \"note\" and
 \"merge_request\" events by the current user along with merge requests
-that are assigned to you and the ones you've created."
-  (let* ((mr-events-p (lab--request-promise
+that are assigned to you, awaiting your review, and the ones you've
+created.
+
+When STATE is non-nil (for example `opened', `merged', or `closed'),
+filter both the event-referenced and scoped merge request queries to
+that state.  When STATE is nil, scoped queries default to `opened' and
+event-referenced merge requests are returned unfiltered."
+  (let* ((scoped-state (or state 'opened))
+         (mr-events-p (lab-request-promise
                        "events"
                        :target_type "merge_request"))
-         (note-events-p (lab--request-promise
+         (note-events-p (lab-request-promise
                          "events"
                          :target_type "note"))
-         (assigned-p (lab--request-promise
+         (assigned-p (lab-request-promise
                       "merge_requests"
                       :scope 'assigned_to_me
-                      :state 'opened))
+                      :state scoped-state))
          (username (alist-get 'username (await (lab-user-promise))))
-         (reviewing-p (lab--request-promise
+         (reviewing-p (lab-request-promise
                        "merge_requests"
                        :reviewer_username username
-                       :state 'opened))
-         (created-p (lab--request-promise
+                       :state scoped-state))
+         (created-p (lab-request-promise
                      "merge_requests"
                      :scope 'created_by_me
-                     :state 'opened))
+                     :state scoped-state))
          (events (append (await mr-events-p) (await note-events-p)))
          (pairs
           (seq-uniq
@@ -2002,9 +2018,11 @@ that are assigned to you and the ones you've created."
                       (lambda (group)
                         (let ((project-id (car group))
                               (iids (mapcar #'cdr (cdr group))))
-                          (lab--request-promise
+                          (apply
+                           #'lab-request-promise
                            (format "projects/%s/merge_requests" project-id)
-                           :%params (mapcar (lambda (iid) (cons "iids[]" iid)) iids))))
+                           :%params (mapcar (lambda (iid) (cons "iids[]" iid)) iids)
+                           (when state (list :state state)))))
                       grouped)))
                    nil)))
     (lab--sort-by-latest-updated
@@ -2012,6 +2030,8 @@ that are assigned to you and the ones you've created."
       (append (await assigned-p) (await reviewing-p) (await created-p) (apply #'append results))
       :key (lambda (mr) (alist-get 'id mr))
       :from-end t))))
+
+(defalias 'lab--participated-merge-requests #'lab-participated-merge-requests)
 
 ;;;###autoload
 (defun lab-list-participated-merge-requests ()
@@ -2021,7 +2041,7 @@ commented or approved."
   (interactive)
   (lab-merge-request-select-and-act-on
    (promise-wait-value
-    (promise-wait lab--promise-timeout (lab--participated-merge-requests)))))
+    (promise-wait lab--promise-timeout (lab-participated-merge-requests)))))
 
 (defun lab-list-group-merge-requests (&optional group)
   "List all open MRs that belongs to GROUP.
