@@ -510,33 +510,34 @@ of the function ~org-dblock-write:lab-merge-requests~ to learn more.
 
 * Using as a GitLab API client
 
-You can use the provided ~lab--request~ function write your on [[https://docs.gitlab.com/ee/api/api_resources.html][GitLab
-API]] wrappers:
+Use ~lab-request~ to write your own [[https://docs.gitlab.com/ee/api/api_resources.html][GitLab API]] wrappers. Keywords
+starting with ~:%~ are reserved for request options. Other keyword
+arguments become URL query parameters:
 
 #+begin_src elisp
 ;; Get *all* pipelines currently running on master, for current project.
 ;; Request blocks the UI.
-(lab--request
+(lab-request
  "projects/#{project}/pipelines"
  :scope "running"
  :ref "master"
- :%collect-all t)
+ :%collect-all? t)
 
 ;; Get *all* pipelines currently running on master, for project 1234.
 ;; Make the request async and get the result in a callback.
-(lab--request
+(lab-request
  "projects/1234/pipelines"
  :scope "running"
  :ref "master"
- :%collect-all t
+ :%collect-all? t
  :%success (lambda (result)
              (message "Got the results...")
              (lab--inspect-obj result)))
 #+end_src
 
-See the documentation of ~lab--request~ for more options, use
-cases. Although this function is subject to change (hence it's marked
-as private), I anticipate the changes will be minimal.
+With ~:%success~, use the callback to receive the result. Do not rely on
+the return value of an asynchronous request. See the ~lab-request~
+docstring for the full list of options.
 
 * Differences & similarities with [[https://github.com/magit/forge][forge]]
 

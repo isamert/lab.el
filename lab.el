@@ -32,7 +32,7 @@
 ;; - Pipelines :: list, open, retry, cancel, delete, watch status...
 ;; - Jobs :: list, open, retry, cancel, delete, show logs/traces...
 ;;
-;; lab.el also provides you `lab--request' function which you can use
+;; lab.el also provides you `lab-request' function which you can use
 ;; to do GitLab API calls easily.
 
 ;;; Code:
@@ -1183,7 +1183,7 @@ this check makes sense without any significant loss of functionality."
    lab-config))
 
 ;;;###autoload
-(cl-defun lab--request
+(cl-defun lab-request
     (endpoint
      &rest params
      &key (%type "GET") %headers %params %data %collect-all? %raw? %success %error %config
@@ -1272,11 +1272,11 @@ Example:
               :error
               (cl-function
                (lambda (&rest rest &key data response &allow-other-keys)
-                 (message ">> lab--request failed with %s, for url=%s detailed info: %s"
+                 (message ">> lab-request failed with %s, for url=%s detailed info: %s"
                           data url rest)
                  (if %error
                      (funcall %error data response)
-                   (error ">> lab--request failed with %s, detailed info: %s"
+                   (error ">> lab-request failed with %s, detailed info: %s"
                           data rest))))
               :sync (not %success)
               :data (if (plistp %data)
@@ -1320,12 +1320,13 @@ Example:
                      (funcall %success data))))
         json)))))
 
-(defun lab--request-promise (&rest params)
-  "Promise version of `lab--request'."
+;;;###autoload
+(defun lab-request-promise (&rest params)
+  "Promise version of `lab-request'."
   (promise-new
    (lambda (resolve reject)
      (apply
-      #'lab--request
+      #'lab-request
       (append
        params
        (list
@@ -1333,13 +1334,8 @@ Example:
         :%error (lambda (data _) (funcall reject data))))))))
 
 ;;;###autoload
-(defalias 'lab-request #'lab--request
-  "Send a GitLab API request.
-Public alias for `lab--request'.")
-
-(defalias 'lab-request-promise #'lab--request-promise
-  "Promise version of `lab-request'.
-Public alias for `lab--request-promise'.")
+(defalias 'lab--request #'lab-request)
+(defalias 'lab--request-promise #'lab-request-promise)
 
 (defun lab--link-next (link-header)
   "Return URL with rel=\"next\" from LINK-HEADER, or nil."
@@ -1353,11 +1349,11 @@ Public alias for `lab--request-promise'.")
 
 (defun lab-user ()
   "Get the currently authenticated user."
-  (lab--request "user"))
+  (lab-request "user"))
 
 (defun lab-user-promise ()
   "Promise version of `lab-user'."
-  (lab--request-promise "user"))
+  (lab-request-promise "user"))
 
 
 ;;;; Projects:
@@ -1384,7 +1380,7 @@ Public alias for `lab--request-promise'.")
   "Return all groups belonging to GROUP.
 If ON-SUCCESS is non-nil, call it asynchronously with the result;
 ON-ERROR, if provided, handles errors."
-  (lab--request
+  (lab-request
    (format "groups/%s/projects" (or (when group (url-hexify-string group)) "#{group}"))
    :with_shared 'false
    :include_subgroups 'true
@@ -1408,7 +1404,7 @@ See `lab-group'.  May be slow if there are many projects."
   "Get all projects owned by you.
 If ON-SUCCESS is non-nil, call it asynchronously with the result;
 ON-ERROR, if provided, handles errors."
-  (lab--request
+  (lab-request
    "projects"
    :owned 'true
    :%collect-all? t
@@ -1433,7 +1429,7 @@ If it's omitted, currently open project is used."
   (interactive (list (lab--read-project-id-interactive-helper)))
   (lab--within-current-project
    (lab-merge-request-select-and-act-on
-    (lab--request
+    (lab-request
      (format "projects/%s/merge_requests" (or project "#{project}"))
      :scope 'all))))
 
@@ -1441,7 +1437,7 @@ If it's omitted, currently open project is used."
 (defun lab-get-project-pipelines (&optional project)
   "Get pipelines for PROJECT.
 If PROJECT is nil, current git project is used."
-  (lab--request
+  (lab-request
    (format "projects/%s/pipelines" (or project "#{project}"))))
 
 (defun lab--pipeline-merge-request-iid (pipeline)
@@ -1472,7 +1468,7 @@ resolves to the enriched list."
            (await (promise-all
                    (mapcar
                     (pcase-lambda (`(,project-id . ,pairs))
-                      (lab--request-promise
+                      (lab-request-promise
                        (format "projects/%s/merge_requests" project-id)
                        :%params (mapcar (lambda (pair) (cons "iids[]" (cdr pair))) pairs)))
                     grouped)))))
@@ -1521,7 +1517,7 @@ If PROJECT is nil,current git project is used."
        (consult--read
         (lab--consult-async-generator
          (lambda (action on-result)
-           (lab--request "projects" :search action :%success on-result))
+           (lab-request "projects" :search action :%success on-result))
          (lambda (result)
            (mapcar
             (lambda (cand)
@@ -1538,7 +1534,7 @@ If PROJECT is nil,current git project is used."
      (let ((input (read-string "Search project: ")))
        (lab--completing-read-object
         "Search project: "
-        (lab--request "projects" :search input)
+        (lab-request "projects" :search input)
         :formatter #'lab--format-project-title
         :category 'lab-project
         :sort? nil)))))
@@ -1551,17 +1547,17 @@ If PROJECT is nil,current git project is used."
   ((?o "Open"
        (lab--open-web-url .web_url))
    (?r "Retry"
-       (lab--request
+       (lab-request
         (format "projects/%s/pipelines/%s/retry" .project_id .id)
         :%type "POST")
        (when lab-pipeline-automatically-watch-after-retry
          (lab-watch-pipeline .web_url)))
    (?c "Cancel"
-       (lab--request
+       (lab-request
         (format "projects/%s/pipelines/%s/cancel" .project_id .id)
         :%type "POST"))
    (?d "Delete"
-       (lab--request
+       (lab-request
         (format "projects/%s/pipelines/%s" .project_id .id)
         :%type "DELETE"))
    (?w "Watch"
@@ -1577,7 +1573,7 @@ If PROJECT is nil,current git project is used."
 ;;;###autoload
 (defun lab-get-pipeline (project-id pipeline-id)
   "Get detailed information for PIPELINE-ID in PROJECT-ID."
-  (lab--request (format "projects/%s/pipelines/%s" project-id pipeline-id)))
+  (lab-request (format "projects/%s/pipelines/%s" project-id pipeline-id)))
 
 ;;;###autoload
 (defun lab-get-pipeline-jobs (project-id pipeline-id)
@@ -1588,10 +1584,10 @@ use a `trigger:' definition. GitLab exposes those through a separate endpoint
 from regular jobs."
   (lab--sort-by-latest-updated
    (append
-    (lab--request
+    (lab-request
      (format "projects/%s/pipelines/%s/jobs" project-id pipeline-id)
      :%collect-all? t)
-    (lab--request
+    (lab-request
      (format "projects/%s/pipelines/%s/bridges" project-id pipeline-id)
      :%collect-all? t))))
 
@@ -1638,7 +1634,7 @@ recurring call, instead of a new watch request."
        (lambda ()
          (when (gethash url lab--watched-pipelines)
            (let* ((lab--current-config .config)
-                  (pipeline-info (lab--request (format "projects/%s/pipelines/%s" .project_id .id))) )
+                  (pipeline-info (lab-request (format "projects/%s/pipelines/%s" .project_id .id))) )
              (let-alist pipeline-info
                (pcase .status
                  ("success"
@@ -1765,7 +1761,7 @@ VARIABLES is an alist, like:
 
 \\='((\"SOME_VAR\" . \"true\"))"
   (let ((result
-         (lab--request (format "projects/%s/pipeline" (or project-id "#{project}"))
+         (lab-request (format "projects/%s/pipeline" (or project-id "#{project}"))
                        :%type "POST"
                        :%headers '(("Content-Type" . "application/json"))
                        :%data (json-encode `((ref . ,ref)
@@ -1812,7 +1808,7 @@ VARIABLES is an alist, like:
        (ansi-color-apply
         (replace-regexp-in-string
          "\r" "\n"
-         (lab--request
+         (lab-request
           (format "projects/%s/jobs/%s/trace"
                   (lab--projid-for-job job)
                   .id)
@@ -1827,19 +1823,19 @@ VARIABLES is an alist, like:
   ((?o "Open"
        (lab--open-web-url .web_url))
    (?r "Retry"
-       (lab--request
+       (lab-request
         (format "projects/%s/jobs/%s/retry" (lab--projid-for-job it) .id)
         :%type "POST"))
    (?R "Run"
-       (lab--request
+       (lab-request
         (format "projects/%s/jobs/%s/play" (lab--projid-for-job it) .id)
         :%type "POST"))
    (?c "Cancel"
-       (lab--request
+       (lab-request
         (format "projects/%s/jobs/%s/cancel" (lab--projid-for-job it) .id)
         :%type "POST"))
    (?d "Delete"
-       (lab--request
+       (lab-request
         (format "projects/%s/jobs/%s/erase" (lab--projid-for-job it) .id)
         :%type "POST"))
    (?t "Trace/logs"
@@ -1852,7 +1848,7 @@ VARIABLES is an alist, like:
 
 (defun lab-get-job (project-id job-id)
   "Get detailed information for JOB-ID in PROJECT-ID."
-  (lab--request (format "projects/%s/jobs/%s" project-id job-id)))
+  (lab-request (format "projects/%s/jobs/%s" project-id job-id)))
 
 ;;;###autoload
 (defun lab-act-on-last-failed-pipeline-job (&optional project-id)
@@ -1884,7 +1880,7 @@ VARIABLES is an alist, like:
        (kill-new .web_url))
    (?m "Mark as ready"
        (let ((result
-              (lab--request
+              (lab-request
                (format "projects/%s/merge_requests/%s" .project_id .iid)
                :%type "PUT"
                :%data `((title . ,(s-chop-prefixes '("WIP: " "Draft: ") .title))))))
@@ -1898,13 +1894,13 @@ VARIABLES is an alist, like:
    (?r "Rebase"
        ;; TODO add a function that rebases merge request with given
        ;; URL and write this in terms of the new function
-       (lab--request
+       (lab-request
         (format "projects/%s/merge_requests/%s/rebase" .project_id .iid)
         :%type "PUT"))
    (?p "Pipelines"
        (lab-pipeline-select-and-act-on
         (lab--sort-by-latest-updated
-         (lab--request
+         (lab-request
           (format "projects/%s/merge_requests/%s/pipelines" .project_id .iid)
           :scope 'all
           :state 'opened))))
@@ -1914,8 +1910,8 @@ VARIABLES is an alist, like:
        (lab--inspect-obj it))))
 
 ;; TODO: Can't parse :%config by `lab--config-for-url' and pass to
-;; `lab--request' from here because `lab-merge-request-act-on' is
-;; generated. Maybe simply pass :%config each time lab--request is
+;; `lab-request' from here because `lab-merge-request-act-on' is
+;; generated. Maybe simply pass :%config each time lab-request is
 ;; called inside the "lab--define-actions-for merge-request".
 (defun lab-act-on-merge-request (url)
   "Act on given merge request URL."
@@ -1927,7 +1923,7 @@ VARIABLES is an alist, like:
 
 (defun lab-get-merge-request-pipelines (project-id mr-id)
   "Get last pipelines for MR-ID in PROJECT-ID."
-  (lab--request
+  (lab-request
    (format "projects/%s/merge_requests/%s/pipelines" project-id mr-id)))
 
 (defun lab-list-branch-merge-requests ()
@@ -1935,7 +1931,7 @@ VARIABLES is an alist, like:
   (interactive)
   (lab-merge-request-select-and-act-on
    (lab--sort-by-latest-updated
-    (lab--request
+    (lab-request
      "projects/#{project}/merge_requests"
      :scope 'all
      :state 'opened
@@ -1947,11 +1943,11 @@ VARIABLES is an alist, like:
   (interactive)
   (lab-merge-request-select-and-act-on
    (lab--sort-by-latest-updated
-    `(,@(lab--request
+    `(,@(lab-request
          "merge_requests"
          :scope 'created_by_me
          :state 'opened)
-      ,@(lab--request
+      ,@(lab-request
          "merge_requests"
          :scope 'assigned_to_me
          :state 'opened)))))
@@ -1962,11 +1958,12 @@ VARIABLES is an alist, like:
   (interactive)
   (lab-merge-request-select-and-act-on
    (lab--sort-by-latest-updated
-    (lab--request
+    (lab-request
      "merge_requests"
      :scope 'reviews_for_me
      :state 'opened))))
 
+;;;###autoload (autoload 'lab-participated-merge-requests "lab")
 (async-defun lab-participated-merge-requests (&optional state)
   "Get recently participated merge requests.
 This fetches merge requests referenced by recent \"note\" and
@@ -2049,7 +2046,7 @@ If GROUP is omitted, `lab-group' is used."
   (interactive)
   (lab-merge-request-select-and-act-on
    (lab--sort-by-latest-updated
-    (lab--request
+    (lab-request
      (format "groups/%s/merge_requests" (or (when group (url-hexify-string group)) "#{group}"))
      :scope 'all
      :state 'opened))))
@@ -2118,7 +2115,7 @@ Async version of `lab--find-main-branch'."
      (lambda (_ data)
        (with-current-buffer currbuf
          (let ((result
-                (lab--request
+                (lab-request
                  "projects/#{project}/merge_requests"
                  :%type "POST"
                  :%data data)))
@@ -2687,14 +2684,14 @@ This function assumes you are currently on a hunk header."
   (let ((mr (lab--parse-merge-request-url url))
         (config (lab--config-for-url url)))
     (let-alist mr
-      (let ((mr-p (lab--request-promise
+      (let ((mr-p (lab-request-promise
                    (format "projects/%s/merge_requests/%s" .project_id .iid)
                    :%config config))
-            (threads-p (lab--request-promise
+            (threads-p (lab-request-promise
                         (format "projects/%s/merge_requests/%s/discussions" .project_id .iid)
                         :%collect-all? t
                         :%config config))
-            (diffs-p (lab--request-promise
+            (diffs-p (lab-request-promise
                       (format "projects/%s/merge_requests/%s/diffs" .project_id .iid)
                       :%collect-all? t
                       :%config config
@@ -2702,7 +2699,7 @@ This function assumes you are currently on a hunk header."
                       ;; 500 in my tests. Hence I'm keeping it at the
                       ;; default value for this endpoint
                       :per_page 20))
-            (versions-p (lab--request-promise
+            (versions-p (lab-request-promise
                          (format "projects/%s/merge_requests/%s/versions" .project_id .iid)
                          :%config config)))
         (list
@@ -2871,7 +2868,7 @@ select one."
           (lambda (_beg _end input)
             (let-alist lab--merge-request
               (message "lab :: Editing...")
-              (lab--request
+              (lab-request
                (format "projects/%s/merge_requests/%s/discussions/%s/notes/%s"
                        .project_id .iid (lab--comment-thread-id selected) (lab--comment-id selected))
                :%type "PUT"
@@ -2913,7 +2910,7 @@ select one."
                '(other top-level))
            (let-alist lab--merge-request
              (message "lab :: Deleting...")
-             (lab--request
+             (lab-request
               (format "projects/%s/merge_requests/%s/discussions/%s/notes/%s"
                       .project_id .iid (lab--comment-thread-id selected) (lab--comment-id selected))
               :%type "DELETE"
@@ -2946,7 +2943,7 @@ OV is the overlay containing the \\='lab-comment object."
     (pcase (lab--comment-status comment)
       ('new (error "You need to send this comment first"))
       ('other (let-alist lab--merge-request
-                (lab--request
+                (lab-request
                  (format "projects/%s/merge_requests/%s/discussions/%s"
                          .project_id .iid (lab--comment-thread-id comment))
                  :resolved "true"
@@ -2970,7 +2967,7 @@ OV is the overlay containing the \\='lab-comment object."
     (pcase (lab--comment-status comment)
       ('new (error "You need to send this comment first"))
       ('other (let-alist lab--merge-request
-                (lab--request
+                (lab-request
                  (format "projects/%s/merge_requests/%s/discussions/%s"
                          .project_id .iid (lab--comment-thread-id comment))
                  :resolved "false"
@@ -3076,7 +3073,7 @@ select one."
                                  ('reply (lab--make-new-thread-reply comment))
                                  (other (error "lab.el :: Not a known placement: %s" other)))))))
       (pcase-dolist (`(,comment . ,payload) payloads)
-        (apply #'lab--request payload)
+        (apply #'lab-request payload)
         (setf (lab--comment-status comment) 'sent)))
     (message "lab :: Sending review...Done"))
   (seq-each (lambda (hook) (funcall hook)) lab-send-review-hook))
@@ -3218,7 +3215,7 @@ and includes author information and timestamps."
               (seq-map
                (lambda (diff-version)
                  (let-alist mr
-                   (lab--request-promise
+                   (lab-request-promise
                     (format "projects/%s/merge_requests/%s/versions/%s" .project_id .iid diff-version)))))
               (promise-all)
               (promise-wait lab--promise-timeout)
@@ -3335,7 +3332,7 @@ and includes author information and timestamps."
        (with-current-buffer buf
          (let-alist lab--merge-request
            (message "lab :: Adding comment...")
-           (lab--request
+           (lab-request
             (format "projects/%s/merge_requests/%s/notes" .project_id .iid)
             :%type "POST"
             :%headers '(("Content-Type" . "application/json"))
@@ -3395,7 +3392,7 @@ nil, fail if we are not on a note."
     (when (y-or-n-p "Are you sure you want to delete this note? ")
       (let-alist lab--merge-request
         (message "lab :: Deleting...")
-        (lab--request
+        (lab-request
          (format "projects/%s/merge_requests/%s/discussions/%s/notes/%s"
                  .project_id .iid thread-id note-id)
          :%type "DELETE"
@@ -3416,7 +3413,7 @@ nil, fail if we are not on a note."
     (when (y-or-n-p "Are you sure you want to edit this note? ")
       (let-alist lab--merge-request
         (message "lab :: Editing...")
-        (lab--request
+        (lab-request
          (format "projects/%s/merge_requests/%s/discussions/%s/notes/%s"
                  .project_id .iid thread-id note-id)
          :%type "PUT"
@@ -3439,7 +3436,7 @@ nil, fail if we are not on a note."
      (lambda (input)
        (let-alist lab--merge-request
          (message "lab :: Adding note...")
-         (lab--request
+         (lab-request
           (format "projects/%s/merge_requests/%s/discussions/%s/notes"
                   .project_id .iid thread-id)
           :%type "POST"
@@ -3474,7 +3471,7 @@ If NO-CONFIRM is non-nil, do not ask for confirmation."
   (let ((thread-id (lab--overview-thread-id 'fail)))
     (when (or no-confirm (y-or-n-p "Resolve this thread? "))
       (let-alist lab--merge-request
-        (lab--request
+        (lab-request
          (format "projects/%s/merge_requests/%s/discussions/%s"
                  .project_id .iid thread-id)
          :resolved "true"
@@ -3492,7 +3489,7 @@ If NO-CONFIRM is non-nil, do not ask for confirmation."
   (let ((thread-id (lab--overview-thread-id 'fail)))
     (when (or no-confirm (y-or-n-p "Unresolve this thread? "))
       (let-alist lab--merge-request
-        (lab--request
+        (lab-request
          (format "projects/%s/merge_requests/%s/discussions/%s"
                  .project_id .iid thread-id)
          :resolved "false"
@@ -3627,7 +3624,7 @@ very simple conversion."
 (defun lab-approve-merge-request ()
   (interactive nil lab-merge-request-diff-mode lab-merge-request-overview-mode)
   (let-alist lab--merge-request
-    (lab--request
+    (lab-request
      (format "projects/%s/merge_requests/%s/approve" .project_id .iid)
      :%type "POST"
      :%success (lambda (_)
@@ -3641,7 +3638,7 @@ very simple conversion."
 (defun lab-unapprove-merge-request ()
   (interactive nil lab-merge-request-diff-mode lab-merge-request-overview-mode)
   (let-alist lab--merge-request
-    (lab--request
+    (lab-request
      (format "projects/%s/merge_requests/%s/unapprove" .project_id .iid)
      :%success (lambda (_)
                  (message "lab :: Unapproved"))
@@ -3654,7 +3651,7 @@ very simple conversion."
   :keymap
   ((?o "Open"
        (lab--open-web-url .target_url))
-   (?d "Mark as done" (lab--request
+   (?d "Mark as done" (lab-request
                        (format "todos/%s/mark_as_done" .id)
                        :%type "POST"))
    (?i "Inspect"
@@ -3664,12 +3661,12 @@ very simple conversion."
   "List all todos for current user."
   (interactive)
   (lab-todo-select-and-act-on
-   (lab--request "todos")))
+   (lab-request "todos")))
 
 (defun lab-mark-done-all-todos ()
   "Mark all todos as done."
   (interactive)
-  (lab--request
+  (lab-request
    "todos/mark_as_done"
    :%type "POST"))
 
@@ -3721,28 +3718,28 @@ PARAMS is an plist where the keys are:
          (mrs
           (pcase type
             ('mine (lab--sort-by-latest-updated
-                    `(,@(lab--request
+                    `(,@(lab-request
                          "merge_requests"
                          :scope 'created_by_me
                          :state state)
-                      ,@(lab--request
+                      ,@(lab-request
                          "merge_requests"
                          :scope 'assigned_to_me
                          :state state))))
             ('review (lab--sort-by-latest-updated
-                      (lab--request
+                      (lab-request
                        "merge_requests"
                        :scope 'reviews_for_me
                        :state state)))
             ('group (let ((group (url-hexify-string
                                  (or (plist-get params :group) (lab--current-group)))))
                       (lab--sort-by-latest-updated
-                       (lab--request
+                       (lab-request
                         (format "groups/%s/merge_requests" group)
                         :scope scope
                         :state state))))
             ;; TODO: Maybe also add branch? :source_branch (or branch (lab-git-current-branch))
-            ('project (lab--request
+            ('project (lab-request
                        (format "projects/%s/merge_requests" (or project "#{project}"))
                        :scope scope
                        :state state)))))
