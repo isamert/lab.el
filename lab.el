@@ -456,15 +456,6 @@ lab-map to list all actions in this keymap.")
   (unless (get-buffer-window lab--inspect-buffer-name)
     (switch-to-buffer-other-window lab--inspect-buffer-name)))
 
-(defun lab--plist-remove-keys-with-prefix (prefix lst)
-  "Return a copy of LST without the key-value pairs whose keys start with PREFIX."
-  (seq-each
-   (lambda (it) (setq lst (map-delete lst it)))
-   (seq-filter
-    (lambda (it) (s-prefix? prefix (symbol-name it)))
-    (map-keys lst)))
-  lst)
-
 (defun lab--length= (lst it)
   (= (length lst) it))
 
@@ -1190,39 +1181,47 @@ this check makes sense without any significant loss of functionality."
      &allow-other-keys)
   "Make a sync or async GitLab API request to ENDPOINT with PARAMS.
 
-Accepted keyword params:
+Keywords beginning with :% are reserved for request options.  Unknown
+options signal an error.  Other keyword arguments become URL query
+parameters.
 
-- %TYPE        HTTP method (default \"GET\").
-- %HEADERS     Additional HTTP headers (alist).
-- %PARAMS      Additional URL query parameters (alist).
-- %DATA        Data/body payload (plist or alist).
-- %COLLECT-ALL If non-nil, auto-paginate and return all results as a list.
-- %RAW?        If non-nil, return raw API response (string), otherwise parse
-               as JSON/alist.
-- %SUCCESS     If non-nil, call as callback with parsed data on success (async).
-- %ERROR       If non-nil, call as callback with data on error.
+- :%type         HTTP method (default \"GET\").
+- :%headers      Additional HTTP headers (alist).
+- :%params       Additional URL query parameters (alist).
+- :%data         Request body (alist, plist, or pre-encoded string).
+- :%collect-all? Fetch all pages of a list endpoint and combine the results.
+- :%raw?         Return the response body as a string instead of parsing JSON.
+- :%config       GitLab configuration plist to use instead of the current one.
+- :%success      Callback called with DATA on success.  Enables async mode.
+- :%error        Callback called with DATA and RESPONSE on failure.
 
-Additional PARAMS are added to the endpoint as URL parameters.
+Without :%success, return the result synchronously.  With :%success,
+use the callback for the result; do not rely on the asynchronous return
+value.
 
-Special endpoint interpolation:
-
-  `#{project}` or `#{group}` will be replaced using buffer-local
-  project/group context.
-
-- If %COLLECT-ALL is given, fetches all pages and collates results.
-- If %RAW? is given, skips JSON parsing and returns raw response.
-- If %SUCCESS is given, makes request asynchronous and calls %SUCCESS
-  with data.  %ERROR is the error callback.
-- Otherwise, returns parsed response (synchronously).
+In ENDPOINT, #{project} and #{group} are replaced using the current
+project and group context.
 
 Example:
-  (lab--request
+  (lab-request
    \"projects/#{project}/pipelines\"
    :scope \"running\"
    :ref \"master\"
-   :%collect-all t)"
-  (setq params (lab--plist-remove-keys-with-prefix ":%" params))
-  (let* ((token (lab--current-token %config))
+   :%collect-all? t)"
+  (let* ((query-params
+          (cl-loop for (key value) on params by #'cddr
+                   if (s-prefix? ":%" (symbol-name key))
+                   do (unless (memq key '(:%type :%headers :%params :%data
+                                          :%collect-all? :%raw? :%success
+                                          :%error :%config))
+                        (error "Unknown lab-request option: %S" key))
+                   else append (list key value)))
+         (body (cond
+                ((stringp %data) %data)
+                ((and (listp %data) (seq-every-p #'consp %data)) %data)
+                ((plistp %data) (lab--plist-to-alist %data))
+                (t (error "lab-request :%%data must be an alist, plist, or string"))))
+         (token (lab--current-token %config))
          (base-url
           (thread-last
             (if (s-prefix? "http" endpoint)
@@ -1241,7 +1240,7 @@ Example:
                   ("pagination" . "offset")))
             ,@(unless %collect-all?
                 `(("per_page" . ,lab-result-count)))
-            ,@(lab--plist-to-alist params)
+            ,@(lab--plist-to-alist query-params)
             ,@%params))
          (initial-url
           (concat base-url
@@ -1279,9 +1278,7 @@ Example:
                    (error ">> lab-request failed with %s, detailed info: %s"
                           data rest))))
               :sync (not %success)
-              :data (if (plistp %data)
-                        (lab--plist-to-alist %data)
-                      %data)))))
+              :data body))))
 
     (cond
      ;; async + collect-all
